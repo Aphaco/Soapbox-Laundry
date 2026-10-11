@@ -147,6 +147,14 @@ app.get('/api/config', (_req, res) => {
     currency: CURRENCY,
     paystackConfigured: Boolean(SECRET),
     supabaseConfigured: Boolean(supabase),
+    debugEnv: {
+      urlSet: Boolean(process.env.SUPABASE_URL),
+      serviceKeySet: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
+      // names only, never values
+      namesContainingSUPA: Object.keys(process.env)
+        .filter((k) => k.toUpperCase().includes('SUPA'))
+        .map((k) => JSON.stringify(k)),
+    },
   });
 });
 
