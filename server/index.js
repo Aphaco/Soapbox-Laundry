@@ -13,6 +13,11 @@ const CHANNELS = (process.env.PAYSTACK_CHANNELS || 'card')
   .filter(Boolean);
 const PORT = process.env.PORT || 3001;
 
+// True when running inside a Netlify Function (or any AWS Lambda-style host).
+// In that case we must NOT call app.listen() or serve the built site ourselves.
+const SERVERLESS =
+  process.env.NETLIFY === 'true' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+
 // Log missing env vars but DO NOT exit — that kills Netlify Functions.
 if (!SECRET) {
   console.error('WARNING: PAYSTACK_SECRET_KEY is not set.');
@@ -275,18 +280,18 @@ app.get('/api/admin/orders', async (req, res) => {
   }
 });
 
-// ---------- Serve the built site in production (local prod only) ----------
-if (process.env.NODE_ENV === 'production' && process.env.NETLIFY !== 'true') {
-  // Compute __dirname lazily so bundlers don't try to resolve it at module load.
+// ---------- Serve the built site in production (own server only, not serverless) ----------
+if (process.env.NODE_ENV === 'production' && !SERVERLESS) {
+  // Compute the folder lazily so bundlers don't try to resolve it at module load.
   const here = path.dirname(new URL(import.meta.url).pathname);
   const dist = path.join(here, '..', 'dist');
   app.use(express.static(dist));
   app.get('*', (_req, res) => res.sendFile(path.join(dist, 'index.html')));
 }
 
-// ---------- Export for Netlify; listen locally ----------
+// ---------- Export for the Netlify Function; listen only on your own machine/server ----------
 export default app;
 
-if (process.env.NETLIFY !== 'true') {
+if (!SERVERLESS) {
   app.listen(PORT, () => console.log(`Soapbox server running on http://localhost:${PORT}`));
 }
