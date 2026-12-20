@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import PaystackPop from '@paystack/inline-js';
 import { BUSINESS } from './config.js';
 import {
   SERVICES, TIME_SLOTS, EXPRESS_RATE, DELIVERY_FEE, FREE_DELIVERY_OVER, MIN_ORDER, MAX_QTY, priceOrder,
 } from '../shared/catalog.js';
 
 const emptyForm = { name: '', email: '', phone: '', address: '', notes: '', pickupDate: '', pickupSlot: '' };
+const DRAFT_KEY = 'soapbox-order-draft';
 
 function nextDays(count = 7) {
   const out = [];
@@ -18,8 +18,14 @@ function nextDays(count = 7) {
   return out;
 }
 
+// Reads what Bachs sent the customer back with, once, on first load.
+function readReturnParams() {
+  const p = new URLSearchParams(window.location.search);
+  return { checkoutId: p.get('checkout_id'), cancelled: p.get('payment') === 'cancelled' };
+}
+
 export default function App() {
-  const [currency, setCurrency] = useState('GHS');
+  const [currency, setCurrency] = useState('USD');
   useEffect(() => {
     fetch('/api/config').then((r) => r.json()).then((c) => c.currency && setCurrency(c.currency)).catch(() => {});
   }, []);
@@ -78,7 +84,7 @@ function Hero({ money, currency }) {
           <ul className="ticks">
             <li>Free delivery on orders above {money(FREE_DELIVERY_OVER * 100)}</li>
             <li>Next-morning express turnaround available</li>
-            <li>Card payments handled securely by Paystack</li>
+            <li>Card payments handled securely by Bachs</li>
           </ul>
         </div>
         <OrderTicket money={money} currency={currency} />
@@ -94,19 +100,58 @@ function OrderTicket({ money, currency }) {
   const [errors, setErrors] = useState({});
   const [formError, setFormError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [receipt, setReceipt] = useState(null);
   const days = useMemo(() => nextDays(7), []);
   const ticketRef = useRef(null);
+  const returnHandled = useRef(false);
 
   const items = SERVICES.map((s) => ({ id: s.id, qty: qty[s.id] || 0 })).filter((i) => i.qty > 0);
   const price = priceOrder(items, express);
 
-  // Scroll to the receipt once it renders
+  // When the customer comes back from Bachs, confirm the payment or restore a cancelled order.
   useEffect(() => {
-    if (receipt) {
+    if (returnHandled.current) return;
+    returnHandled.current = true;
+    const { checkoutId, cancelled } = readReturnParams();
+    if (!checkoutId && !cancelled) return;
+    window.history.replaceState({}, '', window.location.pathname);
+
+    if (cancelled) {
+      try {
+        const draft = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
+        if (draft) {
+          setQty(draft.qty || {});
+          setExpress(Boolean(draft.express));
+          setForm({ ...emptyForm, ...(draft.form || {}) });
+        }
+      } catch { /* ignore */ }
+      setFormError('Payment was cancelled and you have not been charged. Your order is still here if you want to try again.');
       ticketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
     }
-  }, [receipt]);
+
+    (async () => {
+      setConfirming(true);
+      ticketRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      for (let attempt = 0; attempt < 10; attempt++) {
+        try {
+          const res = await fetch(`/api/verify?checkout_id=${encodeURIComponent(checkoutId)}`);
+          const data = await res.json();
+          if (res.ok && data.status === 'paid') {
+            try { sessionStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ }
+            setReceipt({ reference: data.reference, total: data.total, name: data.name || 'there', date: data.date, slot: data.slot });
+            setConfirming(false);
+            return;
+          }
+          if (res.status === 404) break;
+        } catch { /* try again */ }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      setConfirming(false);
+      setFormError(`We have not received confirmation of your payment yet. If you were charged, contact us and quote ${checkoutId}.`);
+    })();
+  }, []);
 
   const setField = (k) => (e) => {
     setForm((f) => ({ ...f, [k]: e.target.value }));
@@ -116,29 +161,6 @@ function OrderTicket({ money, currency }) {
     setQty((q) => ({ ...q, [id]: Math.min(MAX_QTY, Math.max(0, (q[id] || 0) + delta)) }));
     setErrors((er) => ({ ...er, items: undefined }));
   };
-
-  async function confirm(reference) {
-    try {
-      const res = await fetch(`/api/verify/${encodeURIComponent(reference)}`);
-      const data = await res.json();
-      if (res.ok && data.status === 'paid') {
-        setReceipt({
-          reference,
-          total: data.total,
-          name: form.name,
-          email: form.email,
-          date: form.pickupDate,
-          slot: form.pickupSlot,
-        });
-      } else {
-        setFormError(`We have not received confirmation of payment yet. If you were charged, contact us with reference ${reference}.`);
-      }
-    } catch {
-      setFormError(`We could not confirm your payment. If you were charged, contact us with reference ${reference}.`);
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function pay(e) {
     e.preventDefault();
@@ -167,25 +189,15 @@ function OrderTicket({ money, currency }) {
         body: JSON.stringify({ ...form, express, items }),
       });
       const data = await res.json();
-      if (!res.ok) {
+      if (!res.ok || !data.checkoutUrl) {
         setErrors(data.fields || {});
         setFormError(data.error || 'Something went wrong. Please try again.');
         setBusy(false);
         return;
       }
-
-      const popup = new PaystackPop();
-      popup.resumeTransaction(data.accessCode, {
-        onSuccess: () => confirm(data.reference),
-        onCancel: () => {
-          setFormError('Payment was cancelled. Your details are saved, so you can try again.');
-          setBusy(false);
-        },
-        onError: () => {
-          setFormError('The payment window had a problem. Please try again.');
-          setBusy(false);
-        },
-      });
+      // Keep the order so it can be restored if the customer cancels on the payment page.
+      try { sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ qty, express, form })); } catch { /* ignore */ }
+      window.location.assign(data.checkoutUrl);
     } catch {
       setFormError('We could not reach the server. Check your connection and try again.');
       setBusy(false);
@@ -201,6 +213,17 @@ function OrderTicket({ money, currency }) {
     setFormError('');
   }
 
+  if (confirming) {
+    return (
+      <div className="ticket" id="order" ref={ticketRef}>
+        <div className="ticket-top receipt" role="status" aria-live="polite">
+          <h2>Confirming your payment</h2>
+          <p>This usually takes a few seconds. Please keep this page open.</p>
+        </div>
+      </div>
+    );
+  }
+
   if (receipt) {
     return (
       <div className="ticket" id="order" ref={ticketRef}>
@@ -209,7 +232,7 @@ function OrderTicket({ money, currency }) {
           <h2>Payment received</h2>
           <p>
             Thank you, {receipt.name.split(' ')[0]}. We will collect your laundry on <strong>{receipt.date}</strong>,
-            between <strong>{receipt.slot}</strong>. A receipt is on its way to {receipt.email}.
+            between <strong>{receipt.slot}</strong>. Keep your order reference below in case you need to contact us.
           </p>
         </div>
         <div className="ticket-bottom">
@@ -304,10 +327,10 @@ function OrderTicket({ money, currency }) {
         {formError && <p className="err form-err" role="alert">{formError}</p>}
 
         <button className="btn btn-sun btn-block btn-lg" type="submit" disabled={busy}>
-          {busy ? 'Opening secure payment…' : `Pay ${money(price.total)} by card`}
+          {busy ? 'Taking you to secure payment…' : `Pay ${money(price.total)} by card`}
         </button>
         <p className="secure">
-          Payments are processed by Paystack in {currency}. We never see or store your card details.
+          You will pay on a secure Bachs page in {currency}. We never see or store your card details.
         </p>
       </div>
     </form>
@@ -382,9 +405,9 @@ function Faq() {
   const qa = [
     ['How long does it take?', 'Standard orders come back within 48 hours of pickup. Choose express at checkout for next-morning return.'],
     ['How do you charge for wash and fold?', 'By weight. Our rider weighs your bag at pickup. If the weight differs from what you booked, we confirm with you before cleaning.'],
-    ['Is my card information safe?', 'Yes. Payment happens in a secure window run by Paystack. Your card details never touch our website or servers.'],
+    ['Is my card information safe?', 'Yes. You pay on a secure checkout page run by Bachs. Your card details never touch our website or servers.'],
     ['What if something is damaged or missing?', `Tell us within 24 hours of delivery on ${BUSINESS.phone} or ${BUSINESS.email} and we will make it right.`],
-    ['Can I change my pickup time?', `Yes. Call or message us before your pickup window starts.`],
+    ['Can I change my pickup time?', 'Yes. Call or message us before your pickup window starts.'],
   ];
   return (
     <section className="section" id="faq">
